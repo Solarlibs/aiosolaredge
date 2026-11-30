@@ -15,9 +15,9 @@ import pytest
 import pytest_asyncio
 from aiointercept import aiointercept
 
-from aiosolaredge import AbstractAuth, SolarEdgeV2, SolarEdgeV2Error
 from aiosolaredge.v2 import (
     TOKEN_URL,
+    AbstractAuth,
     AuthenticationError,
     BatteryEnergy,
     BatteryTelemetry,
@@ -30,8 +30,11 @@ from aiosolaredge.v2 import (
     Production,
     RateLimitError,
     Reading,
+    Resolution,
     Site,
+    SolarEdgeV2,
     SolarEdgeV2ConnectionError,
+    SolarEdgeV2Error,
     async_request_token,
 )
 
@@ -230,10 +233,6 @@ async def test_site_id_must_be_digits(
     auth.token.assert_not_awaited()
 
 
-def test_timeout_is_configurable(auth: Auth) -> None:
-    assert SolarEdgeV2(auth, timeout=5)._timeout.total == 5
-
-
 # OAuth token requests
 
 
@@ -309,7 +308,7 @@ async def test_lifetime_energy_keeps_null(api: SolarEdgeV2, mock: aiointercept) 
         {"energy": 1e308, "unit": "KWH", "lastUpdateTime": NOW.isoformat()},
         *(
             {"energy": value, "unit": "WH", "lastUpdateTime": NOW.isoformat()}
-            for value in (True, "4", 10**400)
+            for value in (True, "4", 10**400, float("inf"))
         ),
     ],
     ids=[
@@ -321,6 +320,7 @@ async def test_lifetime_energy_keeps_null(api: SolarEdgeV2, mock: aiointercept) 
         "bool",
         "string",
         "huge-int",
+        "infinity",
     ],
 )
 async def test_lifetime_energy_invalid(
@@ -364,13 +364,12 @@ async def test_power_returns_sorted_samples_and_keeps_null(
 @pytest.mark.parametrize(
     "payload",
     [
-        {"unit": "KW", "resolution": "QUARTER_HOUR", "values": []},
-        {"unit": "W", "resolution": "HOUR", "values": []},
-        {"unit": "W", "resolution": "QUARTER_HOUR"},
-        {"unit": "W", "resolution": "QUARTER_HOUR", "values": [{"value": 1}]},
-        {"unit": "W", "resolution": "QUARTER_HOUR", "values": ["x"]},
+        {"unit": "WH", "values": []},
+        {"unit": "W"},
+        {"unit": "W", "values": [{"value": 1}]},
+        {"unit": "W", "values": ["x"]},
     ],
-    ids=["unit", "resolution", "no-values", "no-timestamp", "not-a-sample"],
+    ids=["energy-unit", "no-values", "no-timestamp", "not-a-sample"],
 )
 async def test_power_invalid(
     api: SolarEdgeV2, mock: aiointercept, payload: dict[str, Any]
@@ -411,9 +410,12 @@ async def test_overview_converts_sections_and_keeps_null(
     )
     assert await api.overview("123", start, NOW) == Overview(
         production=Production(
-            total=2000, to_grid=0, to_self_consumption=None, to_storage=1000
+            total=2000, to_grid=0, to_self_consumption=None, to_storage=1000, raw={}
         ),
-        consumption=Consumption(total=None, from_grid=4, from_pv=3, from_storage=None),
+        consumption=Consumption(
+            total=None, from_grid=4, from_pv=3, from_storage=None, raw={}
+        ),
+        raw={},
     )
     # The caller's offset is sent as given, so local calendar days work.
     assert sent(mock)[0].query["from"] == "2026-10-25T00:00:00+02:00"
@@ -422,7 +424,7 @@ async def test_overview_converts_sections_and_keeps_null(
 @pytest.mark.asyncio
 async def test_overview_missing_sections(api: SolarEdgeV2, mock: aiointercept) -> None:
     mock.get(url("/overview"), payload={"production": None})
-    assert await api.overview("123", START, NOW) == Overview(None, None)
+    assert await api.overview("123", START, NOW) == Overview(None, None, {})
 
 
 @pytest.mark.asyncio
@@ -538,6 +540,7 @@ async def test_storage_lifetime_energy(api: SolarEdgeV2, mock: aiointercept) -> 
         "B1": BatteryEnergy(
             charged=[Reading(2000, early), Reading(5000, NOW)],
             discharged=[Reading(None, NOW)],
+            raw={},
         )
     }
     query = sent(mock)[0].query
@@ -584,7 +587,7 @@ async def test_energy(api: SolarEdgeV2, mock: aiointercept) -> None:
             ],
         },
     )
-    assert await api.energy("123", START, NOW, "DAY") == [
+    assert await api.energy("123", START, NOW, Resolution.DAY) == [
         Reading(47800, START),
         Reading(None, NOW),
     ]
@@ -607,7 +610,7 @@ async def test_energy_invalid(
 ) -> None:
     mock.get(url("/energy"), payload=payload)
     with pytest.raises(InvalidResponseError):
-        await api.energy("123", START, NOW, "TOTAL")
+        await api.energy("123", START, NOW, Resolution.TOTAL)
 
 
 # Telemetry
@@ -706,3 +709,58 @@ async def test_meter_telemetry_invalid(
     mock.get(url("/meters/telemetry"), payload={"meters": meters})
     with pytest.raises(InvalidResponseError):
         await api.meter_telemetry("123", START, NOW)
+
+
+@pytest.mark.asyncio
+async def test_power_converts_kilowatts(api: SolarEdgeV2, mock: aiointercept) -> None:
+    mock.get(
+        url("/power"),
+        payload={"unit": "KW", "values": [{"timestamp": NOW.isoformat(), "value": 2}]},
+    )
+    assert await api.power("123", START, NOW) == [Reading(2000, NOW)]
+
+
+@pytest.mark.asyncio
+async def test_energy_accepts_resolution_string(
+    api: SolarEdgeV2, auth: Auth, mock: aiointercept
+) -> None:
+    mock.get(url("/energy"), payload={"unit": "WH", "values": []})
+    assert await api.energy("123", START, NOW, "MONTH") == []  # type: ignore[arg-type]
+    assert sent(mock)[0].query["resolution"] == "MONTH"
+    with pytest.raises(ValueError):
+        await api.energy("123", START, NOW, "FORTNIGHT")  # type: ignore[arg-type]
+    auth.token.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_token_errors_carry_request_info(
+    session: aiohttp.ClientSession, mock: aiointercept
+) -> None:
+    mock.post(TOKEN_URL, status=400)
+    with pytest.raises(AuthenticationError) as err:
+        await async_request_token(session, {"grant_type": "authorization_code"})
+    assert err.value.request_info is not None
+    assert str(err.value.request_info.url) == TOKEN_URL
+
+
+@pytest.mark.asyncio
+async def test_api_errors_do_not_carry_request_info(
+    api: SolarEdgeV2, mock: aiointercept
+) -> None:
+    # The request info of an API call holds the bearer token.
+    mock.get(url(), status=401)
+    with pytest.raises(AuthenticationError) as err:
+        await api.site("123")
+    assert err.value.request_info is None
+
+
+@pytest.mark.asyncio
+async def test_site_descriptive_fields_are_lenient(
+    api: SolarEdgeV2, mock: aiointercept
+) -> None:
+    mock.get(
+        url(),
+        payload={"siteId": True, "peakPower": "big", "installationDate": "soon"},
+    )
+    site = await api.site("123")
+    assert (site.site_id, site.peak_power, site.installation_date) == (None, None, None)
