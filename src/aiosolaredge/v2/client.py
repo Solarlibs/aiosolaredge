@@ -165,7 +165,7 @@ class SolarEdgeV2:
         result: dict[str, BatteryEnergy] = {}
         for battery in batteries:
             serial = battery.get("serialNumber") if isinstance(battery, dict) else None
-            if not isinstance(serial, str) or not serial:
+            if not isinstance(serial, str) or not serial or serial in result:
                 raise InvalidResponseError("Invalid battery identity")
             result[serial] = BatteryEnergy.from_api(battery)
         return result

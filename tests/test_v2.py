@@ -155,8 +155,18 @@ async def test_http_errors_are_typed_and_redacted(
         ({"Retry-After": "soon", "x-ratelimit-remaining-month": "5"}, None, False),
         ({"Retry-After": format_datetime(NOW, usegmt=True)}, 0, False),
         ({"Retry-After": "Sun, 25 Oct 2026 12:00:00 -0000"}, 0, False),
+        ({"Retry-After": "inf"}, None, False),
+        ({"Retry-After": "nan"}, None, False),
     ],
-    ids=["seconds-monthly", "minute", "unparsable", "past-date", "no-zone-date"],
+    ids=[
+        "seconds-monthly",
+        "minute",
+        "unparsable",
+        "past-date",
+        "no-zone-date",
+        "inf",
+        "nan",
+    ],
 )
 async def test_rate_limit(
     api: SolarEdgeV2,
@@ -515,6 +525,14 @@ async def test_inventory_invalid(
 # Storage
 
 
+BATTERY: dict[str, Any] = {
+    "serialNumber": "B1",
+    "unit": "WH",
+    "lifetimeEnergyCharged": [],
+    "lifetimeEnergyDischarged": [],
+}
+
+
 @pytest.mark.asyncio
 async def test_storage_lifetime_energy(api: SolarEdgeV2, mock: aiointercept) -> None:
     early = NOW - timedelta(minutes=15)
@@ -554,13 +572,18 @@ async def test_storage_lifetime_energy(api: SolarEdgeV2, mock: aiointercept) -> 
         None,
         ["B1"],
         [{"serialNumber": ""}],
-        [
-            {"serialNumber": "B1", "lifetimeEnergyCharged": []},
-            {"serialNumber": "B1", "lifetimeEnergyCharged": []},
-        ],
-        [{"serialNumber": "B1", "lifetimeEnergyCharged": []}],
+        [BATTERY, BATTERY],
+        [{"serialNumber": "B1", "unit": "WH", "lifetimeEnergyCharged": []}],
+        [{**BATTERY, "unit": "JOULE"}],
     ],
-    ids=["missing", "not-a-battery", "blank-serial", "duplicate", "no-discharged"],
+    ids=[
+        "missing",
+        "not-a-battery",
+        "blank-serial",
+        "duplicate",
+        "no-discharged",
+        "unknown-unit",
+    ],
 )
 async def test_storage_lifetime_energy_invalid(
     api: SolarEdgeV2, mock: aiointercept, batteries: Any
