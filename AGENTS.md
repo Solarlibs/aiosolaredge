@@ -15,7 +15,6 @@ Asyncio client for the SolarEdge monitoring API (`https://monitoringapi.solaredg
 poetry install
 poetry run pytest                 # runs with coverage (see pyproject.toml)
 pre-commit run --all-files        # ruff, black, mypy, codespell, prettier, ...
-pre-commit install --hook-type commit-msg   # checks commit messages locally
 ```
 
 Python 3.10+ is supported; CI tests 3.10 to 3.14.
@@ -28,7 +27,7 @@ Python 3.10+ is supported; CI tests 3.10 to 3.14.
 
 ## Commits and releases
 
-- Commit messages **and** PR titles must follow Conventional Commits (`feat:`, `fix:`, `chore:`, `ci:`, `docs:`, `test:`, ...). The "Lint Commit Messages" CI job checks every commit on a PR, so rewording only the PR title does not fix a failure.
+- PRs are squash-merged, so the PR title becomes the commit on `main`. The title must follow Conventional Commits (`feat:`, `fix:`, `chore:`, `ci:`, `docs:`, `test:`, ...) with a lowercase subject; the "Lint PR Title" CI job checks it. Individual commits on a PR branch are not checked.
 - Releases are automatic: python-semantic-release runs on each push to `main` and derives the version from commit types (`feat` = minor, `fix`/`perf` = patch). It bumps `pyproject.toml`, `src/aiosolaredge/__init__.py` and `docs/conf.py`, and updates `CHANGELOG.md`. Do not edit versions or the changelog by hand.
 - `chore` and `ci` commits are left out of the changelog.
 
