@@ -36,6 +36,7 @@ from aiosolaredge.v2 import (
     async_request_token,
 )
 from aiosolaredge.v2.http import _raise_for_status
+from aiosolaredge.v2.models import ENERGY_UNITS, scaler
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -820,21 +821,33 @@ async def test_api_errors_do_not_carry_request_info(
 async def test_site_descriptive_fields_are_lenient(
     api: SolarEdgeV2, mock: aiointercept
 ) -> None:
-    for peak_power in ("big", 10**400, float("inf")):
-        mock.get(
-            url(),
-            payload={
-                "siteId": True,
-                "peakPower": peak_power,
-                "installationDate": "soon",
-            },
-        )
-        site = await api.site("123")
-        assert (site.site_id, site.peak_power, site.installation_date) == (
-            None,
-            None,
-            None,
-        )
+    mock.get(
+        url(),
+        payload={"siteId": True, "peakPower": "big", "installationDate": "soon"},
+    )
+    site = await api.site("123")
+    assert (site.site_id, site.peak_power, site.installation_date) == (None, None, None)
+
+
+@pytest.mark.parametrize("value", [10**400, float("inf"), float("nan"), 1e308])
+def test_models_reject_values_json_cannot_carry(value: float) -> None:
+    # orjson already rejects these at decode time; the models still guard
+    # against them for callers building models from Python values.
+    assert Site.from_api({"peakPower": value}).peak_power is None
+    with pytest.raises(InvalidResponseError):
+        scaler(ENERGY_UNITS, "GWH")(value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body", ['{"energy": NaN}', '{"energy": 1' + "0" * 400 + "}"], ids=["nan", "huge"]
+)
+async def test_non_standard_json_is_invalid(
+    api: SolarEdgeV2, mock: aiointercept, body: str
+) -> None:
+    mock.get(url("/lifetime-energy"), body=body, content_type="application/json")
+    with pytest.raises(InvalidResponseError):
+        await api.lifetime_energy("123")
 
 
 @pytest.mark.asyncio

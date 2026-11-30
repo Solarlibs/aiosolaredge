@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any
 
+import orjson
 from aiohttp import ClientError, ClientSession, ClientTimeout, ContentTypeError
 from yarl import URL
 
@@ -123,7 +124,9 @@ async def _request(
             # building the request is the caller's bug and propagates.
             # ContentTypeError is a ClientError but means a bad response.
             try:
-                return await response.json()
+                # orjson decodes large payloads faster, so the event loop
+                # is blocked for less time.
+                return await response.json(loads=orjson.loads)
             except (ContentTypeError, ValueError):
                 raise InvalidResponseError(
                     "Invalid JSON response",
