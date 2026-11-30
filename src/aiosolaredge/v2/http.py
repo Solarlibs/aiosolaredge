@@ -118,7 +118,8 @@ async def _request(
         ) as response:
             status = response.status
             if with_request_info:
-                request_info = response.request_info
+                # Test doubles such as Home Assistant's aiohttp mock omit it.
+                request_info = getattr(response, "request_info", None)
             await _raise_for_status(response, auth_statuses, request_info)
             # Only decoding maps to InvalidResponseError; a ValueError from
             # building the request is the caller's bug and propagates.

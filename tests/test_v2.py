@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime, timedelta, timezone
 from email.utils import format_datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 from unittest.mock import AsyncMock, Mock
 
 import aiohttp
@@ -911,3 +911,25 @@ async def test_request_building_errors_propagate(
     with pytest.raises(ValueError) as err:
         await SolarEdgeV2(BadAuth(session)).site("123")
     assert not isinstance(err.value, SolarEdgeV2Error)
+
+
+@pytest.mark.asyncio
+async def test_token_request_without_request_info() -> None:
+    """A response object without request_info, as in test doubles, still works."""
+
+    class Response:
+        status = 200
+        headers: ClassVar[dict[str, str]] = {}
+
+        async def json(self, loads: Any = None) -> dict[str, Any]:
+            return {"access_token": "a", "expires_in": 60}
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    session = Mock(request=Mock(return_value=Response()))
+    token = await async_request_token(session, {"grant_type": "refresh_token"})
+    assert token == {"access_token": "a", "expires_in": 60}
