@@ -87,7 +87,9 @@ async def main(session: aiohttp.ClientSession, token: str, site_id: int) -> None
     lifetime = await api.lifetime_energy(site_id)
     today = await api.overview(site_id, midnight, now)
     meters = await api.meter_telemetry(site_id, now - timedelta(hours=1), now)
-    per_day = await api.energy(site_id, midnight - timedelta(days=6), now, Resolution.DAY)
+    per_day = await api.energy(
+        site_id, midnight - timedelta(days=6), now, Resolution.DAY
+    )
 ```
 
 | Call                                           | Returns                                                                                   |
@@ -158,7 +160,11 @@ class SolarEdgeOAuth2Implementation(LocalOAuth2ImplementationWithPkce):
         return {**super().extra_authorize_data, "scope": SCOPE}
 
     async def _token_request(self, data: dict[str, Any]) -> dict[str, Any]:
-        data = {**data, "client_id": self.client_id, "client_secret": self.client_secret}
+        data = {
+            **data,
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+        }
         session = async_get_clientsession(self.hass)
         try:
             return await async_request_token(session, data)
@@ -220,8 +226,10 @@ In the coordinator, map errors as in the table above.
 | Battery charged / discharged today          | `storage_lifetime_energy(midnight, now)`: last minus first sample of each counter                                     |
 | Devices                                     | `inventory()`: key by `Device.serial_number`, or by `Device.meter_type` for virtual meters, which have no serial      |
 
-¹ Sites without meter telemetry return `{}`; use the newest non-`None` sample of
-`power(now - 1 hour, now)` for production instead.
+¹ When no meter reports a non-`None` `production_power` sample (including sites
+whose `meter_telemetry` is `{}`, or whose meters only report import and
+export), use the newest non-`None` sample of `power(now - 1 hour, now)` for
+production instead.
 
 A value is `None` when the site does not report it, such as consumption on a
 site without a consumption meter; show it as unavailable rather than 0.

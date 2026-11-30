@@ -10,15 +10,17 @@ missing or malformed become None; malformed measurements raise
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from functools import partial
 from operator import attrgetter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .exceptions import InvalidResponseError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
 
 ENERGY_UNITS = {"WH": 1, "KWH": 1000, "MWH": 1000000, "GWH": 1000000000}
 POWER_UNITS = {None: 1, "W": 1, "KW": 1000}
@@ -31,7 +33,7 @@ DEVICE_TYPES = {
 }
 
 
-class Resolution(str, Enum):
+class Resolution(StrEnum):
     """The period each value of an ``energy`` request covers."""
 
     QUARTER_HOUR = "QUARTER_HOUR"
@@ -71,12 +73,7 @@ class Site:
         return cls(
             site_id=site_id if type(site_id) is int else None,
             name=_text(data, "name"),
-            peak_power=(
-                float(peak_power)
-                if isinstance(peak_power, (int, float))
-                and not isinstance(peak_power, bool)
-                else None
-            ),
+            peak_power=_lenient_number(peak_power),
             timezone=_text(data.get("location"), "timezone"),
             activation_status=_text(data, "activationStatus"),
             installation_date=_lenient_timestamp(data.get("installationDate")),
@@ -268,9 +265,6 @@ class BatteryTelemetry:
 
 def timestamp(value: Any) -> datetime:
     """Parse an ISO 8601 timestamp that must carry a timezone."""
-    if isinstance(value, str) and value.endswith("Z"):
-        # Python 3.10's fromisoformat does not accept the Z suffix.
-        value = value[:-1] + "+00:00"
     try:
         result = datetime.fromisoformat(value)
     except (ValueError, TypeError):
@@ -355,6 +349,13 @@ def _section(part: Any, cls: Any, fields: dict[str, str]) -> Any:
 def _text(data: Any, key: str) -> str | None:
     value = data.get(key) if isinstance(data, dict) else None
     return value if isinstance(value, str) else None
+
+
+def _lenient_number(value: Any) -> float | None:
+    try:
+        return number(value)
+    except InvalidResponseError:
+        return None
 
 
 def _lenient_timestamp(value: Any) -> datetime | None:

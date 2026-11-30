@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, ContentTypeError
 from yarl import URL
@@ -22,6 +20,9 @@ from .exceptions import (
     SolarEdgeV2Error,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
 BASE_URL = URL("https://monitoringapi.solaredge.com/v2")
 AUTHORIZE_URL = "https://connect.solaredge.com/authorize"
 TOKEN_URL = str(BASE_URL / "oauth2" / "token")
@@ -29,6 +30,7 @@ TOKEN_URL = str(BASE_URL / "oauth2" / "token")
 SCOPE = "SITE_DATA DEVICE_DATA"
 
 _TOKEN_TIMEOUT = ClientTimeout(total=30)
+_BODY_PREFIX = 4096
 
 
 class AbstractAuth(ABC):
@@ -80,7 +82,15 @@ async def async_request_token(
         auth_statuses=(400, 401),
         with_request_info=True,
     )
-    if not isinstance(token, dict) or not isinstance(token.get("access_token"), str):
+    expires_in = token.get("expires_in") if isinstance(token, dict) else None
+    if (
+        not isinstance(token, dict)
+        or not isinstance(token.get("access_token"), str)
+        or isinstance(expires_in, bool)
+        or not isinstance(expires_in, (int, float))
+    ):
+        # Home Assistant's OAuth helper logs a token it cannot use, so never
+        # hand one over without an expiry.
         raise InvalidResponseError("Invalid token response")
     return token
 
@@ -110,7 +120,7 @@ async def _request(
             status = response.status
             if with_request_info:
                 request_info = response.request_info
-            _raise_for_status(response, auth_statuses, request_info)
+            await _raise_for_status(response, auth_statuses, request_info)
             return await response.json()
     # ContentTypeError is a ClientError, but means a bad response, not a
     # connection failure.
@@ -118,14 +128,13 @@ async def _request(
         raise InvalidResponseError(
             "Invalid JSON response", http_status=status, request_info=request_info
         ) from None
-    # asyncio.TimeoutError is only an alias of TimeoutError from Python 3.11.
-    except (ClientError, TimeoutError, asyncio.TimeoutError):
+    except (ClientError, TimeoutError):
         raise SolarEdgeV2ConnectionError(
             "Connection failed", http_status=status, request_info=request_info
         ) from None
 
 
-def _raise_for_status(
+async def _raise_for_status(
     response: Any, auth_statuses: tuple[int, ...], request_info: Any
 ) -> None:
     status: int = response.status
@@ -143,9 +152,14 @@ def _raise_for_status(
         )
     if status == 429:
         headers = response.headers
+        # A spent monthly allowance may come with only the per-minute headers
+        # and a "Monthly credit limit reached" body. Read a bounded prefix of
+        # the body to tell; it never goes into the error.
+        body = await response.content.read(_BODY_PREFIX)
         raise RateLimitError(
             _retry_after(headers.get("Retry-After")),
-            headers.get("x-ratelimit-remaining-month", "").strip() == "0",
+            headers.get("x-ratelimit-remaining-month", "").strip() == "0"
+            or b"monthly" in body.lower(),
             request_info=request_info,
         )
     error = SolarEdgeV2ConnectionError if status >= 500 else SolarEdgeV2Error
@@ -169,8 +183,8 @@ def _retry_after(value: str | None) -> float | None:
     except (TypeError, ValueError):
         return None
     if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    return max((when - datetime.now(timezone.utc)).total_seconds(), 0.0)
+        when = when.replace(tzinfo=UTC)
+    return max((when - datetime.now(UTC)).total_seconds(), 0.0)
 
 
 __all__ = [

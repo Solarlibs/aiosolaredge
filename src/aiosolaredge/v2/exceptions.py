@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from aiohttp import RequestInfo
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from aiohttp import RequestInfo
 
 
 class SolarEdgeV2Error(Exception):

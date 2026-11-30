@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
-from collections.abc import AsyncIterator
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from email.utils import format_datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
 import aiohttp
@@ -38,8 +36,11 @@ from aiosolaredge.v2 import (
     async_request_token,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
 BASE = "https://monitoringapi.solaredge.com/v2/sites/123"
-NOW = datetime(2026, 10, 25, 12, tzinfo=timezone.utc)
+NOW = datetime(2026, 10, 25, 12, tzinfo=UTC)
 START = NOW - timedelta(hours=2)
 
 
@@ -106,7 +107,7 @@ async def test_site(api: SolarEdgeV2, auth: Auth, mock: aiointercept) -> None:
         peak_power=26.64,
         timezone="America/Chicago",
         activation_status="ACTIVE",
-        installation_date=datetime(2019, 7, 19, tzinfo=timezone.utc),
+        installation_date=datetime(2019, 7, 19, tzinfo=UTC),
         raw={},
     )
     assert site.raw == payload
@@ -184,7 +185,7 @@ async def test_rate_limit(
 
 @pytest.mark.asyncio
 async def test_rate_limit_future_date(api: SolarEdgeV2, mock: aiointercept) -> None:
-    later = datetime.now(timezone.utc) + timedelta(hours=1)
+    later = datetime.now(UTC) + timedelta(hours=1)
     mock.get(url(), status=429, headers={"Retry-After": format_datetime(later)})
     with pytest.raises(RateLimitError) as err:
         await api.site("123")
@@ -198,10 +199,8 @@ async def test_rate_limit_future_date(api: SolarEdgeV2, mock: aiointercept) -> N
     [
         aiohttp.ClientConnectionError("synthetic-secret"),
         TimeoutError(),
-        # A separate class from TimeoutError on Python 3.10.
-        asyncio.TimeoutError(),
     ],
-    ids=["client-error", "timeout", "asyncio-timeout"],
+    ids=["client-error", "timeout"],
 )
 async def test_connection_errors(
     api: SolarEdgeV2, mock: aiointercept, exception: Exception
@@ -267,8 +266,19 @@ async def test_request_token_sends_json(
         ({"exception": aiohttp.ClientConnectionError()}, SolarEdgeV2ConnectionError),
         ({"body": "<html>", "content_type": "text/html"}, InvalidResponseError),
         ({"payload": {"token_type": "Bearer"}}, InvalidResponseError),
+        ({"payload": {"access_token": "a"}}, InvalidResponseError),
+        ({"payload": {"access_token": "a", "expires_in": True}}, InvalidResponseError),
     ],
-    ids=["bad-grant", "bad-client", "server", "connection", "html", "no-token"],
+    ids=[
+        "bad-grant",
+        "bad-client",
+        "server",
+        "connection",
+        "html",
+        "no-token",
+        "no-expiry",
+        "bool-expiry",
+    ],
 )
 async def test_request_token_errors(
     session: aiohttp.ClientSession,
@@ -781,9 +791,35 @@ async def test_api_errors_do_not_carry_request_info(
 async def test_site_descriptive_fields_are_lenient(
     api: SolarEdgeV2, mock: aiointercept
 ) -> None:
+    for peak_power in ("big", 10**400, float("inf")):
+        mock.get(
+            url(),
+            payload={
+                "siteId": True,
+                "peakPower": peak_power,
+                "installationDate": "soon",
+            },
+        )
+        site = await api.site("123")
+        assert (site.site_id, site.peak_power, site.installation_date) == (
+            None,
+            None,
+            None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_monthly_from_body(
+    api: SolarEdgeV2, mock: aiointercept
+) -> None:
+    # Seen live: monthly exhaustion with only the per-minute headers.
     mock.get(
         url(),
-        payload={"siteId": True, "peakPower": "big", "installationDate": "soon"},
+        status=429,
+        headers={"x-ratelimit-remaining-minute": "7"},
+        body="Monthly credit limit reached",
     )
-    site = await api.site("123")
-    assert (site.site_id, site.peak_power, site.installation_date) == (None, None, None)
+    with pytest.raises(RateLimitError) as err:
+        await api.site("123")
+    assert err.value.monthly_exhausted is True
+    assert "Monthly" not in str(err.value)

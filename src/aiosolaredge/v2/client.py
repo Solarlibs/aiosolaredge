@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from aiohttp import ClientTimeout
-from yarl import URL
 
 from .exceptions import InvalidResponseError
 from .http import BASE_URL, AbstractAuth
@@ -26,6 +24,11 @@ from .models import (
     scaler,
     timestamp,
 )
+
+if TYPE_CHECKING:
+    from datetime import datetime
+
+    from yarl import URL
 
 _DEVICE_PARAMS = tuple(("types", kind) for kind in DEVICE_TYPES)
 
