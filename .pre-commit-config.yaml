@@ -49,6 +49,7 @@ repos:
     rev: v2.4.1
     hooks:
       - id: codespell
+        args: ["--ignore-words-list=hass"]
   - repo: https://github.com/pre-commit/mirrors-mypy
     rev: v1.18.1
     hooks:
