@@ -883,3 +883,18 @@ async def test_rate_limit_body_read(content: _ChunkedContent, monthly: bool) -> 
     with pytest.raises(RateLimitError) as err:
         await _raise_for_status(response, (401,), None)
     assert err.value.monthly_exhausted is monthly
+
+
+@pytest.mark.asyncio
+async def test_request_building_errors_propagate(
+    session: aiohttp.ClientSession, mock: aiointercept
+) -> None:
+    # A caller bug (here a header with a newline) is not a bad response.
+    class BadAuth(AbstractAuth):
+        async def async_get_access_token(self) -> str:
+            return "bad\r\ntoken"
+
+    mock.get(url(), payload={})
+    with pytest.raises(ValueError) as err:
+        await SolarEdgeV2(BadAuth(session)).site("123")
+    assert not isinstance(err.value, SolarEdgeV2Error)

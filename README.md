@@ -169,7 +169,12 @@ class SolarEdgeOAuth2Implementation(LocalOAuth2ImplementationWithPkce):
         try:
             return await async_request_token(session, data)
         except SolarEdgeV2Error as err:
-            if err.request_info is None or err.http_status is None:
+            if (
+                err.request_info is None
+                or err.http_status is None
+                or err.http_status < 400
+            ):
+                # No response, or a successful status with an unusable body.
                 raise OAuth2TokenRequestConnectionError(domain=self.domain) from err
             # Home Assistant maps the status: 4xx starts reauthentication,
             # 429 and 5xx are retried.

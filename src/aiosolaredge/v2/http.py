@@ -119,13 +119,17 @@ async def _request(
             if with_request_info:
                 request_info = response.request_info
             await _raise_for_status(response, auth_statuses, request_info)
-            return await response.json()
-    # ContentTypeError is a ClientError, but means a bad response, not a
-    # connection failure.
-    except (ContentTypeError, ValueError):
-        raise InvalidResponseError(
-            "Invalid JSON response", http_status=status, request_info=request_info
-        ) from None
+            # Only decoding maps to InvalidResponseError; a ValueError from
+            # building the request is the caller's bug and propagates.
+            # ContentTypeError is a ClientError but means a bad response.
+            try:
+                return await response.json()
+            except (ContentTypeError, ValueError):
+                raise InvalidResponseError(
+                    "Invalid JSON response",
+                    http_status=status,
+                    request_info=request_info,
+                ) from None
     except (ClientError, TimeoutError):
         raise SolarEdgeV2ConnectionError(
             "Connection failed", http_status=status, request_info=request_info
