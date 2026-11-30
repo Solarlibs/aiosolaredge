@@ -1,4 +1,4 @@
-import datetime
+import datetime as dt
 import re
 
 import aiohttp
@@ -71,7 +71,7 @@ async def test_simple_requests() -> None:
             payload={"energyDetails": "energyDetails"},
         )
         assert await solar_edge.get_energy_details(
-            123, datetime.datetime.now(), datetime.datetime.now()
+            123, dt.datetime.now(), dt.datetime.now()
         ) == {"energyDetails": "energyDetails"}
 
         pattern = re.compile(
@@ -82,7 +82,7 @@ async def test_simple_requests() -> None:
             payload={"meters": "meters"},
         )
         assert await solar_edge.get_energy_details(
-            123, datetime.datetime.now(), datetime.datetime.now(), meters=["FEEDIN"]
+            123, dt.datetime.now(), dt.datetime.now(), meters=["FEEDIN"]
         ) == {"meters": "meters"}
 
         pattern = re.compile(
@@ -93,7 +93,7 @@ async def test_simple_requests() -> None:
             payload={"storageData": {"batteryCount": 1, "batteries": []}},
         )
         assert await solar_edge.get_storage_data(
-            123, datetime.datetime.now(), datetime.datetime.now()
+            123, dt.datetime.now(), dt.datetime.now()
         ) == {"storageData": {"batteryCount": 1, "batteries": []}}
 
         serials_pattern = re.compile(
@@ -105,8 +105,8 @@ async def test_simple_requests() -> None:
         )
         assert await solar_edge.get_storage_data(
             123,
-            datetime.datetime.now(),
-            datetime.datetime.now(),
+            dt.datetime.now(),
+            dt.datetime.now(),
             serials=["SN1", "SN2"],
         ) == {"storageData": {"batteryCount": 1, "batteries": []}}
         await solar_edge.close()
