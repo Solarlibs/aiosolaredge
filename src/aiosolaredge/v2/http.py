@@ -19,6 +19,7 @@ from .exceptions import (
     SolarEdgeV2ConnectionError,
     SolarEdgeV2Error,
 )
+from .models import number
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -82,15 +83,12 @@ async def async_request_token(
         auth_statuses=(400, 401),
         with_request_info=True,
     )
-    expires_in = token.get("expires_in") if isinstance(token, dict) else None
-    if (
-        not isinstance(token, dict)
-        or not isinstance(token.get("access_token"), str)
-        or isinstance(expires_in, bool)
-        or not isinstance(expires_in, (int, float))
-    ):
-        # Home Assistant's OAuth helper logs a token it cannot use, so never
-        # hand one over without an expiry.
+    if not isinstance(token, dict) or not isinstance(token.get("access_token"), str):
+        raise InvalidResponseError("Invalid token response")
+    # Home Assistant's OAuth helper logs a token it cannot use and computes
+    # when to refresh from expires_in, so never hand one over without a
+    # finite, positive expiry.
+    if number(token.get("expires_in")) <= 0:
         raise InvalidResponseError("Invalid token response")
     return token
 

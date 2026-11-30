@@ -268,6 +268,14 @@ async def test_request_token_sends_json(
         ({"payload": {"token_type": "Bearer"}}, InvalidResponseError),
         ({"payload": {"access_token": "a"}}, InvalidResponseError),
         ({"payload": {"access_token": "a", "expires_in": True}}, InvalidResponseError),
+        ({"payload": {"access_token": "a", "expires_in": 0}}, InvalidResponseError),
+        (
+            {
+                "body": '{"access_token": "a", "expires_in": NaN}',
+                "content_type": "application/json",
+            },
+            InvalidResponseError,
+        ),
     ],
     ids=[
         "bad-grant",
@@ -278,6 +286,8 @@ async def test_request_token_sends_json(
         "no-token",
         "no-expiry",
         "bool-expiry",
+        "zero-expiry",
+        "nan-expiry",
     ],
 )
 async def test_request_token_errors(
