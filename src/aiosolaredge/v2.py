@@ -1,26 +1,55 @@
 """
-Read-only SolarEdge Basic Monitoring V2 client.
+Read-only client for the SolarEdge Basic Monitoring API V2.
 
-Protocol: Basic Monitoring 2.1.0, next - 10/2026. The caller owns OAuth
-refresh/rotation persistence; credentials never appear in URLs or errors.
+The caller owns the OAuth token: it passes a coroutine that returns a valid
+access token, and handles refresh and storage itself. Values come back as the
+API reports them, converted to Wh and W. Daily deltas, totals and other
+derived values are left to the caller.
 """
 
 from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
+from functools import partial
 from typing import Any
 
-from aiohttp import ClientError, ClientSession, ClientTimeout
+from aiohttp import ClientError, ClientSession, ClientTimeout, ContentTypeError
+from yarl import URL
 
-BASE_URL = "https://monitoringapi.solaredge.com/v2"
+BASE_URL = URL("https://monitoringapi.solaredge.com/v2")
+ENERGY_FACTORS = {"WH": 1, "KWH": 1000, "MWH": 1000000, "GWH": 1000000000}
+DEVICE_TYPES = {
+    "inverters": "INVERTER",
+    "meters": "METER",
+    "batteries": "BATTERY",
+    "gateways": "GATEWAY",
+}
+_DEVICE_KEYS = {kind: key for key, kind in DEVICE_TYPES.items()}
+_DEVICE_PARAMS = tuple(("types", kind) for kind in DEVICE_TYPES.values())
+_DEVICE_FIELDS = (
+    "serialNumber",
+    "manufacturer",
+    "model",
+    "firmware",
+    "nameplate",
+    "type",
+    "active",
+    "meterType",
+    "form",
+)
+_QUOTA_HEADERS = tuple(
+    f"x-ratelimit-{field}-{axis}"
+    for axis in ("minute", "month", "second")
+    for field in ("limit", "remaining")
+)
 
 
 class SolarEdgeV2Error(Exception):
-    """A bounded, redacted API failure."""
+    """A request failed; the message never includes tokens or response bodies."""
 
     def __init__(self, message: str = "", *, http_status: int | None = None) -> None:
         super().__init__(message)
@@ -28,37 +57,34 @@ class SolarEdgeV2Error(Exception):
 
 
 class AuthenticationError(SolarEdgeV2Error):
-    """Credentials were rejected."""
+    """The access token was rejected."""
 
 
 class PermissionDeniedError(SolarEdgeV2Error):
-    """Site, scope or subscription does not allow this request."""
+    """The site, scope or subscription does not allow this request."""
 
 
 class InvalidResponseError(SolarEdgeV2Error):
-    """The response violates the measurement contract."""
+    """The response did not have the documented shape."""
 
 
 class RateLimitError(SolarEdgeV2Error):
-    """No automatic retry is performed, including monthly exhaustion."""
+    """The request was throttled; nothing is retried automatically."""
 
-    def __init__(
-        self,
-        retry_after: str | None,
-        *,
-        monthly_exhausted: bool = False,
-        quota: dict[str, int] | None = None,
-        http_status: int | None = None,
-    ) -> None:
-        super().__init__("SolarEdge quota exceeded", http_status=http_status)
+    def __init__(self, retry_after: str | None, quota: dict[str, int]) -> None:
+        super().__init__("SolarEdge quota exceeded", http_status=429)
         self.retry_after = retry_after
-        self.monthly_exhausted = monthly_exhausted
-        self.quota = quota or {}
+        self.quota = quota
+
+    @property
+    def monthly_exhausted(self) -> bool:
+        """Return True when the monthly quota, not a short-term one, ran out."""
+        return self.quota.get("x-ratelimit-remaining-month") == 0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Reading:
-    """A timestamped measurement, in Wh for energy and W for power."""
+    """A value and the time the API reported it for, in Wh or W."""
 
     value: float | None
     timestamp: datetime
@@ -66,164 +92,263 @@ class Reading:
 
 def _timestamp(value: Any) -> datetime:
     if isinstance(value, str) and value.endswith("Z"):
-        # Python 3.10's fromisoformat does not accept the ISO UTC designator.
+        # Python 3.10's fromisoformat does not accept the Z suffix.
         value = value[:-1] + "+00:00"
     try:
         result = datetime.fromisoformat(value)
     except (ValueError, TypeError):
-        raise InvalidResponseError("Invalid measurement timestamp") from None
+        raise InvalidResponseError("Invalid timestamp") from None
     if result.utcoffset() is None:
-        raise InvalidResponseError("Missing measurement timezone")
+        raise InvalidResponseError("Timestamp has no timezone")
     return result
 
 
-def _number(value: Any, nullable: bool = False) -> float | None:
-    if value is None and nullable:
-        return None
+def _number(value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise InvalidResponseError("Invalid measurement value")
+        raise InvalidResponseError("Invalid value")
     try:
-        value = float(value)
+        result = float(value)
     except OverflowError:
-        raise InvalidResponseError("Invalid measurement value") from None
-    if not math.isfinite(value) or value < 0:
-        raise InvalidResponseError("Invalid measurement value")
-    return float(value)
+        raise InvalidResponseError("Invalid value") from None
+    if not math.isfinite(result) or result < 0:
+        raise InvalidResponseError("Invalid value")
+    return result
 
 
-def _site_path(site_id: str) -> str:
+def _energy(value: Any, unit: Any) -> float | None:
+    """Convert an energy value to Wh, keeping null as None."""
+    try:
+        factor = ENERGY_FACTORS[unit]
+    except (KeyError, TypeError):
+        raise InvalidResponseError("Invalid energy unit") from None
+    return None if value is None else _number(_number(value) * factor)
+
+
+def _readings(samples: Any, convert: Callable[[Any], float | None]) -> list[Reading]:
+    """Parse ``[{"timestamp": ..., "value": ...}]`` samples, oldest first."""
+    if not isinstance(samples, list):
+        raise InvalidResponseError("Invalid samples")
+    try:
+        readings = [
+            Reading(convert(item["value"]), _timestamp(item["timestamp"]))
+            for item in samples
+        ]
+    except (KeyError, TypeError):
+        raise InvalidResponseError("Invalid sample") from None
+    readings.sort(key=lambda reading: reading.timestamp)
+    return readings
+
+
+def _power(value: Any) -> float | None:
+    return None if value is None else _number(value)
+
+
+def _window(start: datetime, end: datetime) -> dict[str, str]:
+    if start.utcoffset() is None or end.utcoffset() is None:
+        raise ValueError("Timezone-aware times are required")
+    return {"from": start.isoformat(), "to": end.isoformat()}
+
+
+def _site_url(site_id: str) -> URL:
     if not site_id.isascii() or not site_id.isdecimal():
         raise ValueError("Site ID must contain ASCII digits only")
-    return f"/sites/{site_id}"
+    return BASE_URL / "sites" / site_id
+
+
+def _quota(headers: Mapping[str, str]) -> dict[str, int]:
+    quota = {}
+    for key in _QUOTA_HEADERS:
+        try:
+            value = int(headers.get(key, ""))
+        except ValueError:
+            continue
+        if value >= 0:
+            quota[key] = value
+    return quota
 
 
 class SolarEdgeV2:
-    """Basic site reads; no fleet enumeration, paid API or device commands."""
+    """Read-only client for one or more sites the token can access."""
 
     def __init__(
         self,
         session: ClientSession,
         access_token: Callable[[], Awaitable[str]],
-        before_request: Callable[[], Awaitable[None]] | None = None,
+        timeout: float = 30,
     ) -> None:
         self._session = session
         self._access_token = access_token
-        self._before_request = before_request
+        self._timeout = ClientTimeout(total=timeout)
 
-    async def _get(
-        self,
-        path: str,
-        params: Any = None,
-        *,
-        array: bool = False,
-    ) -> Any:
+    async def _get(self, url: URL, params: Any = None) -> Any:
         token = await self._access_token()
-        if self._before_request is not None:
-            await self._before_request()
         status = None
         try:
             async with self._session.get(
-                BASE_URL + path,
+                url,
                 headers={"Authorization": f"Bearer {token}"},
                 params=params,
-                timeout=ClientTimeout(total=30),
+                timeout=self._timeout,
                 allow_redirects=False,
                 raise_for_status=False,
             ) as response:
                 status = response.status
-                if response.status == 401:
+                if status == 401:
                     raise AuthenticationError(
-                        "SolarEdge authentication rejected", http_status=401
+                        "SolarEdge authentication rejected", http_status=status
                     )
-                if response.status == 403:
+                if status == 403:
                     raise PermissionDeniedError(
-                        "SolarEdge access denied", http_status=403
+                        "SolarEdge access denied", http_status=status
                     )
-                if response.status == 429:
-                    quota = {}
-                    for axis in ("minute", "month", "second"):
-                        for field in ("limit", "remaining"):
-                            key = f"x-ratelimit-{field}-{axis}"
-                            raw = response.headers.get(key, "").strip()
-                            if raw.isascii() and raw.isdecimal() and len(raw) <= 19:
-                                parsed = int(raw)
-                                if parsed <= 2**63 - 1:
-                                    quota[key] = parsed
-                    retry_after = response.headers.get("Retry-After")
-                    if retry_after is not None and len(retry_after) > 128:
-                        retry_after = None
+                if status == 429:
                     raise RateLimitError(
-                        retry_after,
-                        monthly_exhausted=quota.get("x-ratelimit-remaining-month") == 0,
-                        quota=quota,
-                        http_status=429,
+                        response.headers.get("Retry-After"), _quota(response.headers)
                     )
-                if response.status != 200:
+                if status != 200:
                     raise SolarEdgeV2Error(
-                        "SolarEdge request failed", http_status=response.status
+                        "SolarEdge request failed", http_status=status
                     )
-                data = await response.json()
+                return await response.json()
+        # ContentTypeError is a ClientError, but means a bad response, not a
+        # connection failure.
+        except (ContentTypeError, ValueError):
+            raise InvalidResponseError("Invalid JSON response") from None
         # asyncio.TimeoutError is only an alias of TimeoutError from Python 3.11.
         except (ClientError, TimeoutError, asyncio.TimeoutError):
             raise SolarEdgeV2Error("Connection failed", http_status=status) from None
-        except ValueError:
-            raise InvalidResponseError("Invalid JSON response") from None
-        if not isinstance(data, list if array else dict):
+
+    async def _get_dict(self, url: URL, params: Any = None) -> dict[str, Any]:
+        data = await self._get(url, params)
+        if not isinstance(data, dict):
             raise InvalidResponseError("Unexpected response shape")
         return data
 
     async def site(self, site_id: str) -> dict[str, Any]:
-        """Read the authorized site directly; /sites is Fleet-only."""
-        return await self._get(_site_path(site_id))
+        """Return the site details."""
+        return await self._get_dict(_site_url(site_id))
 
     async def lifetime_energy(self, site_id: str) -> Reading:
-        """Read the native onboard production counter, never interval sums."""
-        data = await self._get(_site_path(site_id) + "/lifetime-energy")
+        """Return the site's lifetime production counter, in Wh."""
+        data = await self._get_dict(_site_url(site_id) / "lifetime-energy")
         try:
-            factor = {"WH": 1, "KWH": 1000, "MWH": 1000000, "GWH": 1000000000}[
-                data["unit"]
-            ]
-            value = _number(data["energy"])
+            value = _energy(data["energy"], data["unit"])
             timestamp = _timestamp(data["lastUpdateTime"])
-        except (KeyError, TypeError):
+        except KeyError:
             raise InvalidResponseError("Invalid lifetime energy response") from None
         if value is None:
             raise InvalidResponseError("Missing lifetime energy")
-        return Reading(_number(value * factor), timestamp)
+        return Reading(value, timestamp)
 
-    async def power(self, site_id: str, now: datetime) -> Reading:
+    async def power(
+        self, site_id: str, start: datetime, end: datetime
+    ) -> list[Reading]:
         """
-        Return the latest 15-minute sample, not instantaneous power.
+        Return the site's 15-minute average power samples, in W, oldest first.
 
-        A latest null remains null; older non-null samples must not conceal it.
+        These are averages over each quarter hour, not instantaneous readings.
+        A sample the API reports as null stays None.
         """
-        path = _site_path(site_id) + "/power"
-        if now.utcoffset() is None:
-            raise ValueError("A timezone-aware time is required")
-        now = now.astimezone(timezone.utc)
-        data = await self._get(
-            path,
-            {
-                "from": (now - timedelta(hours=2)).isoformat(),
-                "to": now.isoformat(),
-                "resolution": "QUARTER_HOUR",
-                "unit": "W",
-            },
+        data = await self._get_dict(
+            _site_url(site_id) / "power",
+            {**_window(start, end), "resolution": "QUARTER_HOUR", "unit": "W"},
         )
-        try:
-            if data["unit"] != "W" or data["resolution"] != "QUARTER_HOUR":
-                raise InvalidResponseError("Unexpected power units or resolution")
-            readings = [
-                Reading(
-                    _number(item["value"], nullable=True), _timestamp(item["timestamp"])
-                )
-                for item in data["values"]
-            ]
-        except (KeyError, TypeError):
-            raise InvalidResponseError("Invalid power response") from None
-        if not readings:
-            raise InvalidResponseError("No power samples")
-        reading = max(readings, key=lambda item: item.timestamp)
-        if reading.timestamp > now or now - reading.timestamp > timedelta(hours=2):
-            raise InvalidResponseError("Power sample outside requested window")
-        return reading
+        if data.get("unit") != "W" or data.get("resolution") != "QUARTER_HOUR":
+            raise InvalidResponseError("Unexpected power unit or resolution")
+        return _readings(data.get("values"), _power)
+
+    async def overview(
+        self, site_id: str, start: datetime, end: datetime
+    ) -> dict[str, dict[str, float | None] | None]:
+        """
+        Return the site's energy totals between two times, in Wh.
+
+        The result has ``production`` and ``consumption`` sections that map the
+        API's field names (``total``, ``toGrid``, ``fromGrid``, ...) to values.
+        A section the API leaves out or reports as null is None.
+        """
+        data = await self._get_dict(
+            _site_url(site_id) / "overview", _window(start, end)
+        )
+        result: dict[str, dict[str, float | None] | None] = {}
+        for section in ("production", "consumption"):
+            part = data.get(section)
+            if part is None:
+                result[section] = None
+                continue
+            if not isinstance(part, dict):
+                raise InvalidResponseError("Invalid overview section")
+            unit = part.get("unit")
+            result[section] = {
+                field: _energy(value, unit)
+                for field, value in part.items()
+                if field != "unit"
+            }
+        return result
+
+    async def inventory(self, site_id: str) -> dict[str, list[dict[str, Any]]]:
+        """
+        Return the site's inverters, meters, batteries and gateways.
+
+        A physical meter is listed once per role (``meterType``, e.g. FeedIn
+        and Purchased), and virtual (calculated) meters have no serial number.
+        Every other device has a unique serial number.
+        """
+        data = await self._get(_site_url(site_id) / "devices", _DEVICE_PARAMS)
+        if not isinstance(data, list):
+            raise InvalidResponseError("Unexpected response shape")
+        result: dict[str, list[dict[str, Any]]] = {key: [] for key in DEVICE_TYPES}
+        seen: set[tuple[Any, ...]] = set()
+        for item in data:
+            if not isinstance(item, dict):
+                raise InvalidResponseError("Invalid inventory device")
+            kind = item.get("type")
+            key = _DEVICE_KEYS.get(kind) if isinstance(kind, str) else None
+            serial = item.get("serialNumber")
+            meter_type = item.get("meterType")
+            if kind == "METER" and not (
+                isinstance(meter_type, str) and meter_type.strip()
+            ):
+                raise InvalidResponseError("Invalid inventory device")
+            virtual_meter = kind == "METER" and item.get("form") == "virtual"
+            if not (isinstance(serial, str) and serial) and not (
+                virtual_meter and serial is None
+            ):
+                raise InvalidResponseError("Invalid inventory device")
+            identity = (kind, serial, meter_type if kind == "METER" else None)
+            if key is None or identity in seen:
+                raise InvalidResponseError("Unexpected or duplicate inventory device")
+            seen.add(identity)
+            result[key].append(
+                {field: item[field] for field in _DEVICE_FIELDS if field in item}
+            )
+        return result
+
+    async def storage_lifetime_energy(
+        self, site_id: str, start: datetime, end: datetime
+    ) -> dict[str, dict[str, list[Reading]]]:
+        """
+        Return each battery's lifetime charged and discharged counters, in Wh.
+
+        Keyed by battery serial number. Each battery has ``charged`` and
+        ``discharged`` lists of samples, oldest first.
+        """
+        data = await self._get_dict(
+            _site_url(site_id) / "storage" / "lifetime-energy", _window(start, end)
+        )
+        batteries = data.get("batteries")
+        if not isinstance(batteries, list):
+            raise InvalidResponseError("Missing battery counters")
+        result: dict[str, dict[str, list[Reading]]] = {}
+        for battery in batteries:
+            serial = battery.get("serialNumber") if isinstance(battery, dict) else None
+            if not isinstance(serial, str) or not serial.strip() or serial in result:
+                raise InvalidResponseError("Invalid battery identity")
+            energy = partial(_energy, unit=battery.get("unit"))
+            result[serial] = {
+                "charged": _readings(battery.get("lifetimeEnergyCharged"), energy),
+                "discharged": _readings(
+                    battery.get("lifetimeEnergyDischarged"), energy
+                ),
+            }
+        return result
