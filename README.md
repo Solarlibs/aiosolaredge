@@ -1,14 +1,14 @@
 # Asyncio SolarEdge
 
 <p align="center">
-  <a href="https://github.com/bdraco/aiosolaredge/actions/workflows/ci.yml?query=branch%3Amain">
-    <img src="https://img.shields.io/github/actions/workflow/status/bdraco/aiosolaredge/ci.yml?branch=main&label=CI&logo=github&style=flat-square" alt="CI Status" >
+  <a href="https://github.com/Solarlibs/aiosolaredge/actions/workflows/ci.yml?query=branch%3Amain">
+    <img src="https://img.shields.io/github/actions/workflow/status/Solarlibs/aiosolaredge/ci.yml?branch=main&label=CI&logo=github&style=flat-square" alt="CI Status" >
   </a>
   <a href="https://aiosolaredge.readthedocs.io">
     <img src="https://img.shields.io/readthedocs/aiosolaredge.svg?logo=read-the-docs&logoColor=fff&style=flat-square" alt="Documentation Status">
   </a>
-  <a href="https://codecov.io/gh/bdraco/aiosolaredge">
-    <img src="https://img.shields.io/codecov/c/github/bdraco/aiosolaredge.svg?logo=codecov&logoColor=fff&style=flat-square" alt="Test coverage percentage">
+  <a href="https://codecov.io/gh/Solarlibs/aiosolaredge">
+    <img src="https://img.shields.io/codecov/c/github/Solarlibs/aiosolaredge.svg?logo=codecov&logoColor=fff&style=flat-square" alt="Test coverage percentage">
   </a>
 </p>
 <p align="center">
@@ -34,7 +34,7 @@
 
 **Documentation**: <a href="https://aiosolaredge.readthedocs.io" target="_blank">https://aiosolaredge.readthedocs.io </a>
 
-**Source Code**: <a href="https://github.com/bdraco/aiosolaredge" target="_blank">https://github.com/bdraco/aiosolaredge </a>
+**Source Code**: <a href="https://github.com/Solarlibs/aiosolaredge" target="_blank">https://github.com/Solarlibs/aiosolaredge </a>
 
 ---
 
