@@ -32,7 +32,7 @@ yarl = ">=1.9.0"
 pytest = ">=7,<10"
 pytest-cov = ">=3,<8"
 pytest-asyncio = ">=0.23.6,<1.6.0"
-aiointercept = "^0.1.7"
+aiointercept = ">=0.1.7,<1.1.0"
 
 [tool.poetry.group.docs]
 optional = true
