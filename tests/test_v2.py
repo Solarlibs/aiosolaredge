@@ -14,14 +14,12 @@ import pytest
 import pytest_asyncio
 from aiointercept import aiointercept
 
-from aiosolaredge import (
+from aiosolaredge import Reading, SolarEdgeV2, SolarEdgeV2Error
+from aiosolaredge.v2 import (
     AuthenticationError,
     InvalidResponseError,
     PermissionDeniedError,
     RateLimitError,
-    Reading,
-    SolarEdgeV2,
-    SolarEdgeV2Error,
 )
 
 BASE = "https://monitoringapi.solaredge.com/v2/sites/123"
@@ -106,7 +104,6 @@ async def test_rate_limit_keeps_allowlisted_quota_headers(api, mock):
             "x-ratelimit-remaining-month": "0",
             "x-ratelimit-limit-month": "2000",
             "x-ratelimit-remaining-minute": "not-a-number",
-            "x-ratelimit-limit-second": "-1",
             "X-Private-Token": "synthetic-private",
         },
     )
@@ -132,21 +129,20 @@ async def test_rate_limit_minute_quota_is_not_monthly(api, mock):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "exception", [aiohttp.ClientConnectionError("synthetic-secret"), TimeoutError()]
+    "exception",
+    [
+        aiohttp.ClientConnectionError("synthetic-secret"),
+        TimeoutError(),
+        # A separate class from TimeoutError on Python 3.10.
+        asyncio.TimeoutError(),
+    ],
+    ids=["client-error", "timeout", "asyncio-timeout"],
 )
 async def test_connection_errors(api, mock, exception):
     mock.get(url(), exception=exception)
     with pytest.raises(SolarEdgeV2Error, match="Connection failed") as err:
         await api.site("123")
     assert err.value.http_status is None
-
-
-@pytest.mark.asyncio
-async def test_asyncio_timeout_is_a_connection_error(api, mock):
-    # asyncio.TimeoutError is a separate class on Python 3.10.
-    mock.get(url(), exception=asyncio.TimeoutError())
-    with pytest.raises(SolarEdgeV2Error, match="Connection failed"):
-        await api.site("123")
 
 
 @pytest.mark.asyncio
@@ -195,29 +191,35 @@ async def test_lifetime_energy_units(api, mock, unit, factor):
 
 
 @pytest.mark.asyncio
+async def test_lifetime_energy_keeps_null(api, mock):
+    mock.get(
+        url("/lifetime-energy"),
+        payload={"energy": None, "unit": "WH", "lastUpdateTime": NOW.isoformat()},
+    )
+    assert await api.lifetime_energy("123") == Reading(None, NOW)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "payload",
     [
         {"energy": 1, "unit": "WH"},
-        {"energy": None, "unit": "WH", "lastUpdateTime": NOW.isoformat()},
         {"energy": 1, "unit": "JOULE", "lastUpdateTime": NOW.isoformat()},
         {"energy": 1, "unit": "WH", "lastUpdateTime": "2026-10-25T12:00:00"},
         {"energy": 1, "unit": "WH", "lastUpdateTime": "yesterday"},
         {"energy": 1e308, "unit": "KWH", "lastUpdateTime": NOW.isoformat()},
         *(
             {"energy": value, "unit": "WH", "lastUpdateTime": NOW.isoformat()}
-            for value in (True, -1, "4", 10**400)
+            for value in (True, "4", 10**400)
         ),
     ],
     ids=[
         "missing-time",
-        "null",
         "unknown-unit",
         "naive-time",
         "bad-time",
         "overflow-after-unit",
         "bool",
-        "negative",
         "string",
         "huge-int",
     ],
@@ -332,18 +334,18 @@ async def test_overview_invalid(api, mock, payload):
 
 
 @pytest.mark.asyncio
-async def test_inventory_requests_all_types_and_keeps_known_fields(api, mock):
-    mock.get(
-        url("/devices"),
-        payload=[
-            {"serialNumber": "B1", "type": "BATTERY", "model": "x", "owner": "ME"}
-        ],
-    )
-    data = await api.inventory("123")
-    assert data == {
+async def test_inventory_groups_devices_by_type(api, mock):
+    meters: list[dict[str, Any]] = [
+        {"type": "METER", "serialNumber": None, "meterType": "Consumption"},
+        {"type": "METER", "serialNumber": "M1", "meterType": "FeedIn"},
+        {"type": "METER", "serialNumber": "M1", "meterType": "Purchased"},
+    ]
+    battery = {"type": "BATTERY", "serialNumber": "B1", "connectedTo": "I1"}
+    mock.get(url("/devices"), payload=[battery, *meters])
+    assert await api.inventory("123") == {
         "inverters": [],
-        "meters": [],
-        "batteries": [{"serialNumber": "B1", "type": "BATTERY", "model": "x"}],
+        "meters": meters,
+        "batteries": [battery],
         "gateways": [],
     }
     assert set(sent(mock)[0].query.getall("types")) == {
@@ -355,27 +357,6 @@ async def test_inventory_requests_all_types_and_keeps_known_fields(api, mock):
 
 
 @pytest.mark.asyncio
-async def test_inventory_virtual_and_multi_role_meters(api, mock):
-    """One physical meter is listed per role; virtual meters have no serial."""
-    meters: list[dict[str, Any]] = [
-        {"serialNumber": None, "meterType": "SelfConsumption", "form": "virtual"},
-        {"serialNumber": "M1", "meterType": "FeedIn", "form": "physical"},
-        {"serialNumber": "M1", "meterType": "Purchased", "form": "physical"},
-        {"serialNumber": None, "meterType": "Consumption", "form": "virtual"},
-    ]
-    mock.get(
-        url("/devices"),
-        payload=[
-            {"serialNumber": "I1", "type": "INVERTER", "connectedTo": None},
-            *({**meter, "type": "METER", "connectedTo": "I1"} for meter in meters),
-        ],
-    )
-    data = await api.inventory("123")
-    assert data["inverters"] == [{"serialNumber": "I1", "type": "INVERTER"}]
-    assert data["meters"] == [{**meter, "type": "METER"} for meter in meters]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "devices",
     [
@@ -383,33 +364,10 @@ async def test_inventory_virtual_and_multi_role_meters(api, mock):
         ["not-a-device"],
         [{"serialNumber": "X1", "type": "OPTIMIZER"}],
         [{"serialNumber": "X1", "type": ["METER"]}],
-        [{"serialNumber": "M1", "type": "METER", "meterType": ["FeedIn"]}],
-        [{"serialNumber": None, "type": "METER", "meterType": "FeedIn"}],
-        [{"serialNumber": "", "type": "METER", "meterType": "X", "form": "virtual"}],
-        [{"serialNumber": None, "type": "BATTERY", "form": "virtual"}],
-        [
-            {"serialNumber": "M1", "type": "METER", "meterType": "FeedIn"},
-            {"serialNumber": "M1", "type": "METER", "meterType": "FeedIn"},
-        ],
-        [
-            {"serialNumber": "I1", "type": "INVERTER"},
-            {"serialNumber": "I1", "type": "INVERTER"},
-        ],
     ],
-    ids=[
-        "not-a-list",
-        "not-a-device",
-        "unrequested-type",
-        "unhashable-type",
-        "bad-meter-role",
-        "physical-meter-without-serial",
-        "virtual-meter-empty-serial",
-        "battery-without-serial",
-        "same-meter-role-twice",
-        "same-inverter-twice",
-    ],
+    ids=["not-a-list", "not-a-device", "unrequested-type", "unhashable-type"],
 )
-async def test_inventory_rejects_ambiguous_devices(api, mock, devices):
+async def test_inventory_invalid(api, mock, devices):
     mock.get(url("/devices"), payload=devices)
     with pytest.raises(InvalidResponseError):
         await api.inventory("123")
@@ -455,7 +413,7 @@ async def test_storage_lifetime_energy(api, mock):
     [
         None,
         ["B1"],
-        [{"serialNumber": " "}],
+        [{"serialNumber": ""}],
         [
             {"serialNumber": "B1", "lifetimeEnergyCharged": []},
             {"serialNumber": "B1", "lifetimeEnergyCharged": []},

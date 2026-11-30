@@ -15,6 +15,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
+from operator import attrgetter
 from typing import Any
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, ContentTypeError
@@ -30,17 +31,7 @@ DEVICE_TYPES = {
 }
 _DEVICE_KEYS = {kind: key for key, kind in DEVICE_TYPES.items()}
 _DEVICE_PARAMS = tuple(("types", kind) for kind in DEVICE_TYPES.values())
-_DEVICE_FIELDS = (
-    "serialNumber",
-    "manufacturer",
-    "model",
-    "firmware",
-    "nameplate",
-    "type",
-    "active",
-    "meterType",
-    "form",
-)
+_BY_TIMESTAMP = attrgetter("timestamp")
 _QUOTA_HEADERS = tuple(
     f"x-ratelimit-{field}-{axis}"
     for axis in ("minute", "month", "second")
@@ -110,9 +101,13 @@ def _number(value: Any) -> float:
         result = float(value)
     except OverflowError:
         raise InvalidResponseError("Invalid value") from None
-    if not math.isfinite(result) or result < 0:
+    if not math.isfinite(result):
         raise InvalidResponseError("Invalid value")
     return result
+
+
+def _optional(value: Any) -> float | None:
+    return None if value is None else _number(value)
 
 
 def _energy(value: Any, unit: Any) -> float | None:
@@ -121,7 +116,8 @@ def _energy(value: Any, unit: Any) -> float | None:
         factor = ENERGY_FACTORS[unit]
     except (KeyError, TypeError):
         raise InvalidResponseError("Invalid energy unit") from None
-    return None if value is None else _number(_number(value) * factor)
+    number = _optional(value)
+    return None if number is None else _number(number * factor)
 
 
 def _readings(samples: Any, convert: Callable[[Any], float | None]) -> list[Reading]:
@@ -135,12 +131,20 @@ def _readings(samples: Any, convert: Callable[[Any], float | None]) -> list[Read
         ]
     except (KeyError, TypeError):
         raise InvalidResponseError("Invalid sample") from None
-    readings.sort(key=lambda reading: reading.timestamp)
+    readings.sort(key=_BY_TIMESTAMP)
     return readings
 
 
-def _power(value: Any) -> float | None:
-    return None if value is None else _number(value)
+def _section(part: Any) -> dict[str, float | None] | None:
+    """Convert one overview section to Wh; the section's unit applies to all."""
+    if part is None:
+        return None
+    if not isinstance(part, dict):
+        raise InvalidResponseError("Invalid overview section")
+    unit = part.get("unit")
+    return {
+        field: _energy(value, unit) for field, value in part.items() if field != "unit"
+    }
 
 
 def _window(start: datetime, end: datetime) -> dict[str, str]:
@@ -159,11 +163,9 @@ def _quota(headers: Mapping[str, str]) -> dict[str, int]:
     quota = {}
     for key in _QUOTA_HEADERS:
         try:
-            value = int(headers.get(key, ""))
-        except ValueError:
+            quota[key] = int(headers[key])
+        except (KeyError, ValueError):
             continue
-        if value >= 0:
-            quota[key] = value
     return quota
 
 
@@ -236,8 +238,6 @@ class SolarEdgeV2:
             timestamp = _timestamp(data["lastUpdateTime"])
         except KeyError:
             raise InvalidResponseError("Invalid lifetime energy response") from None
-        if value is None:
-            raise InvalidResponseError("Missing lifetime energy")
         return Reading(value, timestamp)
 
     async def power(
@@ -255,7 +255,7 @@ class SolarEdgeV2:
         )
         if data.get("unit") != "W" or data.get("resolution") != "QUARTER_HOUR":
             raise InvalidResponseError("Unexpected power unit or resolution")
-        return _readings(data.get("values"), _power)
+        return _readings(data.get("values"), _optional)
 
     async def overview(
         self, site_id: str, start: datetime, end: datetime
@@ -270,58 +270,29 @@ class SolarEdgeV2:
         data = await self._get_dict(
             _site_url(site_id) / "overview", _window(start, end)
         )
-        result: dict[str, dict[str, float | None] | None] = {}
-        for section in ("production", "consumption"):
-            part = data.get(section)
-            if part is None:
-                result[section] = None
-                continue
-            if not isinstance(part, dict):
-                raise InvalidResponseError("Invalid overview section")
-            unit = part.get("unit")
-            result[section] = {
-                field: _energy(value, unit)
-                for field, value in part.items()
-                if field != "unit"
-            }
-        return result
+        return {
+            section: _section(data.get(section))
+            for section in ("production", "consumption")
+        }
 
     async def inventory(self, site_id: str) -> dict[str, list[dict[str, Any]]]:
         """
-        Return the site's inverters, meters, batteries and gateways.
+        Return the site's inverters, meters, batteries and gateways, by type.
 
-        A physical meter is listed once per role (``meterType``, e.g. FeedIn
-        and Purchased), and virtual (calculated) meters have no serial number.
-        Every other device has a unique serial number.
+        Each device is the API's object, unchanged. A physical meter is listed
+        once per role (``meterType``, e.g. FeedIn and Purchased), and virtual
+        (calculated) meters have no serial number.
         """
         data = await self._get(_site_url(site_id) / "devices", _DEVICE_PARAMS)
         if not isinstance(data, list):
             raise InvalidResponseError("Unexpected response shape")
         result: dict[str, list[dict[str, Any]]] = {key: [] for key in DEVICE_TYPES}
-        seen: set[tuple[Any, ...]] = set()
         for item in data:
-            if not isinstance(item, dict):
-                raise InvalidResponseError("Invalid inventory device")
-            kind = item.get("type")
+            kind = item.get("type") if isinstance(item, dict) else None
             key = _DEVICE_KEYS.get(kind) if isinstance(kind, str) else None
-            serial = item.get("serialNumber")
-            meter_type = item.get("meterType")
-            if kind == "METER" and not (
-                isinstance(meter_type, str) and meter_type.strip()
-            ):
+            if key is None:
                 raise InvalidResponseError("Invalid inventory device")
-            virtual_meter = kind == "METER" and item.get("form") == "virtual"
-            if not (isinstance(serial, str) and serial) and not (
-                virtual_meter and serial is None
-            ):
-                raise InvalidResponseError("Invalid inventory device")
-            identity = (kind, serial, meter_type if kind == "METER" else None)
-            if key is None or identity in seen:
-                raise InvalidResponseError("Unexpected or duplicate inventory device")
-            seen.add(identity)
-            result[key].append(
-                {field: item[field] for field in _DEVICE_FIELDS if field in item}
-            )
+            result[key].append(item)
         return result
 
     async def storage_lifetime_energy(
@@ -342,7 +313,7 @@ class SolarEdgeV2:
         result: dict[str, dict[str, list[Reading]]] = {}
         for battery in batteries:
             serial = battery.get("serialNumber") if isinstance(battery, dict) else None
-            if not isinstance(serial, str) or not serial.strip() or serial in result:
+            if not isinstance(serial, str) or not serial or serial in result:
                 raise InvalidResponseError("Invalid battery identity")
             energy = partial(_energy, unit=battery.get("unit"))
             result[serial] = {
