@@ -33,6 +33,8 @@ TOKEN_URL = str(BASE_URL / "oauth2" / "token")
 SCOPES = ("SITE_DATA", "DEVICE_DATA")
 
 _ENERGY_FACTORS = {"WH": 1, "KWH": 1000, "MWH": 1000000, "GWH": 1000000000}
+_POWER_FACTORS = {None: 1, "W": 1, "KW": 1000}
+_PERCENT_FACTORS = {None: 1, "%": 1}
 _DEVICE_TYPES = {
     "INVERTER": "inverters",
     "METER": "meters",
@@ -157,6 +159,31 @@ class Overview:
 
     production: Production | None
     consumption: Consumption | None
+
+
+@dataclass(frozen=True, slots=True)
+class MeterTelemetry:
+    """A meter's power samples in W, oldest first. ``raw`` holds the API object."""
+
+    production_power: list[Reading]
+    consumption_power: list[Reading]
+    import_power: list[Reading]
+    export_power: list[Reading]
+    raw: dict[str, Any] = field(repr=False, compare=False)
+
+
+@dataclass(frozen=True, slots=True)
+class BatteryTelemetry:
+    """
+    A battery's samples, oldest first. ``raw`` holds the API object.
+
+    Power is in W; ``state_of_energy`` is the charge level in percent.
+    """
+
+    charge_power: list[Reading]
+    discharge_power: list[Reading]
+    state_of_energy: list[Reading]
+    raw: dict[str, Any] = field(repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,6 +342,37 @@ def _readings(samples: Any, convert: Callable[[Any], float | None]) -> list[Read
     return readings
 
 
+def _metric(
+    data: dict[str, Any], key: str, factors: Mapping[Any, int]
+) -> list[Reading]:
+    """Parse a ``{"unit": ..., "values": [...]}`` metric; missing means no samples."""
+    metric = data.get(key)
+    if metric is None:
+        return []
+    if not isinstance(metric, dict):
+        raise InvalidResponseError("Invalid metric")
+    unit = metric.get("unit")
+    if not isinstance(unit, (str, type(None))) or unit not in factors:
+        raise InvalidResponseError("Invalid metric unit")
+    factor = factors[unit]
+
+    def convert(value: Any) -> float | None:
+        number = _optional(value)
+        return None if number is None else _number(number * factor)
+
+    return _readings(metric.get("values"), convert)
+
+
+def _by_serial(data: Any) -> dict[str, dict[str, Any]]:
+    """Validate a ``{serial: {...}}`` mapping."""
+    if not isinstance(data, dict) or not all(
+        isinstance(serial, str) and serial and isinstance(item, dict)
+        for serial, item in data.items()
+    ):
+        raise InvalidResponseError("Unexpected response shape")
+    return data
+
+
 def _section(part: Any) -> Callable[[str], float | None] | None:
     """Return a field-to-Wh reader for an overview section, or None."""
     if part is None:
@@ -460,6 +518,67 @@ class SolarEdgeV2:
         if data.get("unit") != "W" or data.get("resolution") != "QUARTER_HOUR":
             raise InvalidResponseError("Unexpected power unit or resolution")
         return _readings(data.get("values"), _optional)
+
+    async def energy(
+        self, site_id: int | str, start: datetime, end: datetime, resolution: str
+    ) -> list[Reading]:
+        """
+        Return the site's production energy per period, in Wh, oldest first.
+
+        ``resolution`` is the API's period, such as ``"QUARTER_HOUR"``,
+        ``"HOUR"``, ``"DAY"``, ``"MONTH"`` or ``"TOTAL"`` (one value for the
+        whole range). Each reading's timestamp is the start of its period.
+        """
+        data = await self._get_dict(
+            _site_url(site_id) / "energy",
+            {**_window(start, end), "resolution": resolution},
+        )
+        return _readings(data.get("values"), partial(_energy, unit=data.get("unit")))
+
+    async def meter_telemetry(
+        self, site_id: int | str, start: datetime, end: datetime
+    ) -> dict[str, MeterTelemetry]:
+        """
+        Return each meter's 15-minute power samples, keyed by meter serial.
+
+        Sites without meters, or whose meters report nothing, return ``{}``.
+        """
+        data = await self._get_dict(
+            _site_url(site_id) / "meters" / "telemetry",
+            {**_window(start, end), "resolution": "QUARTER_HOUR"},
+        )
+        return {
+            serial: MeterTelemetry(
+                production_power=_metric(meter, "productionPower", _POWER_FACTORS),
+                consumption_power=_metric(meter, "consumptionPower", _POWER_FACTORS),
+                import_power=_metric(meter, "importPower", _POWER_FACTORS),
+                export_power=_metric(meter, "exportPower", _POWER_FACTORS),
+                raw=meter,
+            )
+            for serial, meter in _by_serial(data.get("meters")).items()
+        }
+
+    async def storage_telemetry(
+        self, site_id: int | str, start: datetime, end: datetime
+    ) -> dict[str, BatteryTelemetry]:
+        """
+        Return each battery's 15-minute samples, keyed by battery serial.
+
+        Sites without batteries return ``{}``.
+        """
+        data = await self._get_dict(
+            _site_url(site_id) / "storage" / "telemetry",
+            {**_window(start, end), "resolution": "QUARTER_HOUR"},
+        )
+        return {
+            serial: BatteryTelemetry(
+                charge_power=_metric(battery, "chargePower", _POWER_FACTORS),
+                discharge_power=_metric(battery, "dischargePower", _POWER_FACTORS),
+                state_of_energy=_metric(battery, "stateOfEnergy", _PERCENT_FACTORS),
+                raw=battery,
+            )
+            for serial, battery in _by_serial(data.get("storage")).items()
+        }
 
     async def overview(
         self, site_id: int | str, start: datetime, end: datetime

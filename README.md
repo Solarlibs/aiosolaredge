@@ -94,6 +94,9 @@ async def main(session: aiohttp.ClientSession, token: str, site_id: int) -> None
 | `overview(site_id, start, end)`                | `Overview`: `production` and `consumption` totals in Wh for the range                     |
 | `inventory(site_id)`                           | `Inventory`: `inverters`, `meters`, `batteries`, `gateways` as `Device` objects           |
 | `storage_lifetime_energy(site_id, start, end)` | `dict[serial, BatteryEnergy]`: lifetime charged and discharged counters in Wh             |
+| `energy(site_id, start, end, resolution)`      | `list[Reading]`: production in Wh per period (`"DAY"`, `"MONTH"`, `"TOTAL"`, ...)         |
+| `meter_telemetry(site_id, start, end)`         | `dict[serial, MeterTelemetry]`: production, consumption, import and export power in W     |
+| `storage_telemetry(site_id, start, end)`       | `dict[serial, BatteryTelemetry]`: charge and discharge power in W, charge level in %      |
 
 - Energy is always in Wh and power in W, whatever unit the API used. A value the
   API reports as null is `None`, never 0.
@@ -111,8 +114,9 @@ async def main(session: aiohttp.ClientSession, token: str, site_id: int) -> None
 | `SolarEdgeV2ConnectionError` | SolarEdge could not be reached, timed out or had a server error                                      |
 | `InvalidResponseError`       | The response did not have the documented shape                                                       |
 
-Nothing is retried automatically. SolarEdge's quota is small (a burst of about
-ten calls in a minute is enough to be throttled), so poll sparingly.
+Nothing is retried automatically. SolarEdge allows 10 calls a minute per
+application, plus a monthly allowance, so poll sparingly and cache what changes
+slowly (site details, inventory).
 
 ## Using V2 in a Home Assistant integration
 
@@ -209,14 +213,15 @@ api = SolarEdgeV2(SolarEdgeAuth(hass, oauth_session))
 
 ### 4. From results to sensors
 
-| Sensor                                      | Source                                                                                                                |
-| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| Lifetime energy                             | `lifetime_energy()`; `total_increasing`, Wh                                                                           |
-| Energy today / month / year                 | `overview(start, now).production.total`, with `start` at local midnight, the 1st, or 1 January in `Site.timezone`     |
-| Imported, exported, self-consumed, consumed | `overview(...)`: `consumption.from_grid`, `production.to_grid`, `production.to_self_consumption`, `consumption.total` |
-| Current power                               | the newest non-`None` sample from `power(now - 1 hour, now)`                                                          |
-| Battery charged / discharged today          | `storage_lifetime_energy(midnight, now)`: last minus first sample of each counter                                     |
-| Devices                                     | `inventory()`: one device per `Device.serial_number`; meters are listed once per `meter_type`                         |
+| Sensor                                                | Source                                                                                                                                                                             |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Lifetime energy                                       | `lifetime_energy()`; `total_increasing`, Wh                                                                                                                                        |
+| Energy today / month / year                           | `overview(start, now).production.total`, with `start` at local midnight, the 1st, or 1 January in `Site.timezone`                                                                  |
+| Imported, exported, self-consumed, consumed           | `overview(...)`: `consumption.from_grid`, `production.to_grid`, `production.to_self_consumption`, `consumption.total`                                                              |
+| Current production, consumption, import, export power | the newest non-`None` sample of each `meter_telemetry(now - 1 hour, now)` series, summed across meters; without meters, the newest non-`None` sample of `power(now - 1 hour, now)` |
+| Battery power and charge level                        | the newest non-`None` sample of each `storage_telemetry(now - 1 hour, now)` series                                                                                                 |
+| Battery charged / discharged today                    | `storage_lifetime_energy(midnight, now)`: last minus first sample of each counter                                                                                                  |
+| Devices                                               | `inventory()`: one device per `Device.serial_number`; meters are listed once per `meter_type`                                                                                      |
 
 Fields are `None` when a site does not report them (for example consumption on
 a site without a consumption meter); show those sensors as unavailable rather

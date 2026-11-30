@@ -20,9 +20,11 @@ from aiosolaredge.v2 import (
     TOKEN_URL,
     AuthenticationError,
     BatteryEnergy,
+    BatteryTelemetry,
     Consumption,
     Device,
     InvalidResponseError,
+    MeterTelemetry,
     Overview,
     PermissionDeniedError,
     Production,
@@ -563,3 +565,144 @@ async def test_storage_lifetime_energy_invalid(
     mock.get(url("/storage/lifetime-energy"), payload={"batteries": batteries})
     with pytest.raises(InvalidResponseError):
         await api.storage_lifetime_energy("123", START, NOW)
+
+
+# Energy
+
+
+@pytest.mark.asyncio
+async def test_energy(api: SolarEdgeV2, mock: aiointercept) -> None:
+    mock.get(
+        url("/energy"),
+        payload={
+            "period": {"from": START.isoformat(), "to": NOW.isoformat()},
+            "unit": "KWH",
+            "resolution": "DAY",
+            "values": [
+                {"timestamp": NOW.isoformat(), "value": None},
+                {"timestamp": START.isoformat(), "value": 47.8},
+            ],
+        },
+    )
+    assert await api.energy("123", START, NOW, "DAY") == [
+        Reading(47800, START),
+        Reading(None, NOW),
+    ]
+    query = sent(mock)[0].query
+    assert (query["from"], query["to"], query["resolution"]) == (
+        START.isoformat(),
+        NOW.isoformat(),
+        "DAY",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [{"values": [{"timestamp": NOW.isoformat(), "value": 1}]}, {"unit": "WH"}],
+    ids=["no-unit", "no-values"],
+)
+async def test_energy_invalid(
+    api: SolarEdgeV2, mock: aiointercept, payload: dict[str, Any]
+) -> None:
+    mock.get(url("/energy"), payload=payload)
+    with pytest.raises(InvalidResponseError):
+        await api.energy("123", START, NOW, "TOTAL")
+
+
+# Telemetry
+
+
+def metric(unit: str | None, *values: float | None) -> dict[str, Any]:
+    samples = [
+        {"timestamp": (START + timedelta(minutes=15 * i)).isoformat(), "value": value}
+        for i, value in enumerate(values)
+    ]
+    return {"values": samples} if unit is None else {"unit": unit, "values": samples}
+
+
+def readings(*values: float | None) -> list[Reading]:
+    return [
+        Reading(value, START + timedelta(minutes=15 * i))
+        for i, value in enumerate(values)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_meter_telemetry(api: SolarEdgeV2, mock: aiointercept) -> None:
+    meter = {
+        "productionPower": metric("W", 2500, None),
+        "consumptionPower": metric("KW", 1.8),
+        "exportPower": metric(None, 700),
+    }
+    mock.get(url("/meters/telemetry"), payload={"meters": {"M1": meter}})
+    assert await api.meter_telemetry("123", START, NOW) == {
+        "M1": MeterTelemetry(
+            production_power=readings(2500, None),
+            consumption_power=readings(1800),
+            import_power=[],
+            export_power=readings(700),
+            raw={},
+        )
+    }
+    assert sent(mock)[0].query["resolution"] == "QUARTER_HOUR"
+
+
+@pytest.mark.asyncio
+async def test_storage_telemetry(api: SolarEdgeV2, mock: aiointercept) -> None:
+    battery = {
+        "chargePower": metric("W", 300),
+        "dischargePower": metric("W", 0),
+        "stateOfEnergy": metric("%", 65),
+    }
+    mock.get(url("/storage/telemetry"), payload={"storage": {"B1": battery}})
+    result = await api.storage_telemetry("123", START, NOW)
+    assert result == {
+        "B1": BatteryTelemetry(
+            charge_power=readings(300),
+            discharge_power=readings(0),
+            state_of_energy=readings(65),
+            raw={},
+        )
+    }
+    assert result["B1"].raw == battery
+
+
+@pytest.mark.asyncio
+async def test_telemetry_empty_site(api: SolarEdgeV2, mock: aiointercept) -> None:
+    mock.get(url("/meters/telemetry"), payload={"meters": {}})
+    mock.get(url("/storage/telemetry"), payload={"storage": {}})
+    assert await api.meter_telemetry("123", START, NOW) == {}
+    assert await api.storage_telemetry("123", START, NOW) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "meters",
+    [
+        None,
+        [],
+        {"M1": "x"},
+        {"": {}},
+        {"M1": {"productionPower": [1]}},
+        {"M1": {"productionPower": metric("KWH", 1)}},
+        {"M1": {"productionPower": {"unit": ["W"], "values": []}}},
+        {"M1": {"productionPower": {"unit": "W"}}},
+    ],
+    ids=[
+        "missing",
+        "list",
+        "not-a-meter",
+        "blank-serial",
+        "not-a-metric",
+        "energy-unit",
+        "unhashable-unit",
+        "no-values",
+    ],
+)
+async def test_meter_telemetry_invalid(
+    api: SolarEdgeV2, mock: aiointercept, meters: Any
+) -> None:
+    mock.get(url("/meters/telemetry"), payload={"meters": meters})
+    with pytest.raises(InvalidResponseError):
+        await api.meter_telemetry("123", START, NOW)
