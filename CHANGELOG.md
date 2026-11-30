@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.1.1 (2026-11-30)
+
+### Bug fixes
+
+- Point package urls at the solarlibs repository ([`1d84d4f`](https://github.com/Solarlibs/aiosolaredge/commit/1d84d4f0a4c3146654d3943b63dcacf4ca909254))
+- Point package urls at the solarlibs repository ([`1d84d4f`](https://github.com/Solarlibs/aiosolaredge/commit/1d84d4f0a4c3146654d3943b63dcacf4ca909254))
+
 ## v1.1.0 (2026-11-30)
 
 ### Features
