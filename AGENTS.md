@@ -17,7 +17,7 @@ poetry run pytest                 # runs with coverage (see pyproject.toml)
 pre-commit run --all-files        # ruff, black, mypy, codespell, prettier, ...
 ```
 
-Python 3.10+ is supported; CI tests 3.10 to 3.14.
+Python 3.12+ is supported; CI tests 3.12 to 3.15.
 
 ## Conventions
 
