@@ -153,7 +153,7 @@ async def _raise_for_status(
         # A spent monthly allowance may come with only the per-minute headers
         # and a "Monthly credit limit reached" body. Read a bounded prefix of
         # the body to tell; it never goes into the error.
-        body = await response.content.read(_BODY_PREFIX)
+        body = await _body_prefix(response)
         raise RateLimitError(
             _retry_after(headers.get("Retry-After")),
             headers.get("x-ratelimit-remaining-month", "").strip() == "0"
@@ -164,6 +164,20 @@ async def _raise_for_status(
     raise error(
         "SolarEdge request failed", http_status=status, request_info=request_info
     )
+
+
+async def _body_prefix(response: Any) -> bytes:
+    """Read up to ``_BODY_PREFIX`` bytes; a failed read gives what arrived."""
+    body = b""
+    try:
+        while len(body) < _BODY_PREFIX:
+            chunk = await response.content.read(_BODY_PREFIX - len(body))
+            if not chunk:
+                break
+            body += chunk
+    except (ClientError, TimeoutError):
+        pass
+    return body
 
 
 def _retry_after(value: str | None) -> float | None:
@@ -178,7 +192,7 @@ def _retry_after(value: str | None) -> float | None:
         return max(seconds, 0.0) if math.isfinite(seconds) else None
     try:
         when = parsedate_to_datetime(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if when.tzinfo is None:
         when = when.replace(tzinfo=UTC)

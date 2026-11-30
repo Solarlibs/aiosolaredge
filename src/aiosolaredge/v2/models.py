@@ -59,6 +59,7 @@ class Site:
 
     site_id: int | None
     name: str | None
+    #: The installed peak power in W (the API reports kW).
     peak_power: float | None
     timezone: str | None
     activation_status: str | None
@@ -73,7 +74,7 @@ class Site:
         return cls(
             site_id=site_id if type(site_id) is int else None,
             name=_text(data, "name"),
-            peak_power=_lenient_number(peak_power),
+            peak_power=_lenient_scale(peak_power, 1000),
             timezone=_text(data.get("location"), "timezone"),
             activation_status=_text(data, "activationStatus"),
             installation_date=_lenient_timestamp(data.get("installationDate")),
@@ -351,9 +352,9 @@ def _text(data: Any, key: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _lenient_number(value: Any) -> float | None:
+def _lenient_scale(value: Any, factor: int) -> float | None:
     try:
-        return number(value)
+        return _scale(value, factor)
     except InvalidResponseError:
         return None
 

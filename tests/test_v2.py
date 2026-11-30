@@ -6,7 +6,7 @@ import re
 from datetime import UTC, datetime, timedelta, timezone
 from email.utils import format_datetime
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import pytest
@@ -35,6 +35,7 @@ from aiosolaredge.v2 import (
     SolarEdgeV2Error,
     async_request_token,
 )
+from aiosolaredge.v2.http import _raise_for_status
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -104,7 +105,7 @@ async def test_site(api: SolarEdgeV2, auth: Auth, mock: aiointercept) -> None:
     assert site == Site(
         site_id=123,
         name="Home",
-        peak_power=26.64,
+        peak_power=26640,
         timezone="America/Chicago",
         activation_status="ACTIVE",
         installation_date=datetime(2019, 7, 19, tzinfo=UTC),
@@ -156,6 +157,7 @@ async def test_http_errors_are_typed_and_redacted(
         ({"Retry-After": "soon", "x-ratelimit-remaining-month": "5"}, None, False),
         ({"Retry-After": format_datetime(NOW, usegmt=True)}, 0, False),
         ({"Retry-After": "Sun, 25 Oct 2026 12:00:00 -0000"}, 0, False),
+        ({"Retry-After": "Sun, 25 Oct 99999999999 12:00:00 GMT"}, None, False),
         ({"Retry-After": "inf"}, None, False),
         ({"Retry-After": "nan"}, None, False),
     ],
@@ -165,6 +167,7 @@ async def test_http_errors_are_typed_and_redacted(
         "unparsable",
         "past-date",
         "no-zone-date",
+        "overflow-date",
         "inf",
         "nan",
     ],
@@ -276,6 +279,20 @@ async def test_request_token_sends_json(
             },
             InvalidResponseError,
         ),
+        (
+            {
+                "body": '{"access_token": "a", "expires_in": 1e400}',
+                "content_type": "application/json",
+            },
+            InvalidResponseError,
+        ),
+        (
+            {
+                "body": '{"access_token": "a", "expires_in": 1' + "0" * 400 + "}",
+                "content_type": "application/json",
+            },
+            InvalidResponseError,
+        ),
     ],
     ids=[
         "bad-grant",
@@ -288,6 +305,8 @@ async def test_request_token_sends_json(
         "bool-expiry",
         "zero-expiry",
         "nan-expiry",
+        "infinite-expiry",
+        "huge-expiry",
     ],
 )
 async def test_request_token_errors(
@@ -833,3 +852,34 @@ async def test_rate_limit_monthly_from_body(
         await api.site("123")
     assert err.value.monthly_exhausted is True
     assert "Monthly" not in str(err.value)
+
+
+class _ChunkedContent:
+    """Serve a body a few bytes per read, as a slow connection might."""
+
+    def __init__(self, body: bytes, fail: bool = False) -> None:
+        self._body = body
+        self._fail = fail
+
+    async def read(self, n: int) -> bytes:
+        if self._fail:
+            raise aiohttp.ClientPayloadError("dropped")
+        chunk, self._body = self._body[: min(n, 3)], self._body[min(n, 3) :]
+        return chunk
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "monthly"),
+    [
+        (_ChunkedContent(b"Monthly credit limit reached"), True),
+        (_ChunkedContent(b"x", fail=True), False),
+        (_ChunkedContent(b"x" * 5000 + b"monthly"), False),
+    ],
+    ids=["split-body", "failed-read", "past-limit"],
+)
+async def test_rate_limit_body_read(content: _ChunkedContent, monthly: bool) -> None:
+    response = Mock(status=429, headers={}, content=content)
+    with pytest.raises(RateLimitError) as err:
+        await _raise_for_status(response, (401,), None)
+    assert err.value.monthly_exhausted is monthly
